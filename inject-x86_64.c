@@ -9,321 +9,220 @@
 #include "ptrace.h"
 
 /*
- * injectSharedLibrary()
+ * bootstrap()
  *
- * This is the code that will actually be injected into the target process.
- * This code is responsible for loading the shared library into the target
- * process' address space.  First, it calls malloc() to allocate a buffer to
- * hold the filename of the library to be loaded. Then, it calls
- * __libc_dlopen_mode(), libc's implementation of dlopen(), to load the desired
- * shared library. Finally, it calls free() to free the buffer containing the
- * library name. Each time it needs to give control back to the injector
- * process, it breaks back in by executing an "int $3" instruction. See the
- * comments below for more details on how this works.
+ * Shellcode injected into the target process.  Runs on a PRIVATE stack
+ * (mmap'd by the injector) so the target's original stack is untouched.
+ * Only calls dlopen() to load the shared library — no malloc/free.
  *
+ * Registers on entry:
+ *   rdi = address of dlopen() in target
+ *   rsi = address of the .so path (pre-written by injector)
+ *   rdx = RTLD_LAZY (1)
  */
 
-void injectSharedLibrary(long mallocaddr, long freeaddr, long dlopenaddr)
+void bootstrap(long dlopenaddr, long pathaddr, long flags)
 {
-	// here are the assumptions I'm making about what data will be located
-	// where at the time the target executes this code:
-	//
-	//   rdi = address of malloc() in target process
-	//   rsi = address of free() in target process
-	//   rdx = address of __libc_dlopen_mode() in target process
-	//   rcx = size of the path to the shared library we want to load
-
-	// save addresses of free() and __libc_dlopen_mode() on the stack for later use
+	// Align stack for x86_64 ABI and call dlopen(path, flags)
 	asm(
-		// rsi is going to contain the address of free(). it's going to get wiped
-		// out by the call to malloc(), so save it on the stack for later
-		"push %rsi \n"
-		// same thing for rdx, which will contain the address of _dl_open()
-		"push %rdx"
-	);
+		"mov %rsp, %r12 \n"
+		"and $0xf, %r12 \n"
+		"sub %r12, %rsp \n"   // RSP now 16-byte aligned
 
-	// call malloc() from within the target process
-	asm(
-		// save previous value of r9, because we're going to use it to call malloc()
-		"push %r9 \n"
-		// now move the address of malloc() into r9
-		"mov %rdi,%r9 \n"
-		// choose the amount of memory to allocate with malloc() based on the size
-		// of the path to the shared library passed via rcx
-		"mov %rcx,%rdi \n"
-		// now call r9; malloc()
-		"callq *%r9 \n"
-		// after returning from malloc(), pop the previous value of r9 off the stack
-		"pop %r9 \n"
-		// break in so that we can see what malloc() returned
-		"int $3"
-	);
+		"push %r9 \n"          // save r9
+		"push %r8 \n"          // dummy push (alignment: 2 pushes = 16 bytes)
+		"mov %rdi, %r9 \n"     // r9 = dlopen address
+		"mov %rsi, %rdi \n"    // 1st arg: path address
+		"mov %rdx, %rsi \n"    // 2nd arg: flags (RTLD_LAZY)
+		"callq *%r9 \n"        // dlopen(path, flags)
+		"pop %r8 \n"           // undo dummy push
+		"pop %r9 \n"           // restore r9
+		"int $3 \n"            // break: injector reads rax for dlopen result
 
-	// call __libc_dlopen_mode() to load the shared library
-	asm(
-		// get the address of __libc_dlopen_mode() off of the stack so we can call it
-		"pop %rdx \n"
-		// as before, save the previous value of r9 on the stack
-		"push %r9 \n"
-		// copy the address of __libc_dlopen_mode() into r9
-		"mov %rdx,%r9 \n"
-		// 1st argument to __libc_dlopen_mode(): filename = the address of the buffer returned by malloc()
-		"mov %rax,%rdi \n"
-		// 2nd argument to __libc_dlopen_mode(): flag = RTLD_LAZY
-		"movabs $1,%rsi \n"
-		// call __libc_dlopen_mode()
-		"callq *%r9 \n"
-		// restore old r9 value
-		"pop %r9 \n"
-		// break in so that we can see what __libc_dlopen_mode() returned
-		"int $3"
+		// restore stack alignment for compiler epilogue
+		"add %r12, %rsp"
 	);
-
-	// call free() to free the buffer we allocated earlier.
-	//
-	// Note: I found that if you put a nonzero value in r9, free() seems to
-	// interpret that as an address to be freed, even though it's only
-	// supposed to take one argument. As a result, I had to call it using a
-	// register that's not used as part of the x64 calling convention. I
-	// chose rbx.
-	asm(
-		// at this point, rax should still contain our malloc()d buffer from earlier.
-		// we're going to free it, so move rax into rdi to make it the first argument to free().
-		"mov %rax,%rdi \n"
-		// pop rsi so that we can get the address to free(), which we pushed onto the stack a while ago.
-		"pop %rsi \n"
-		// save previous rbx value
-		"push %rbx \n"
-		// load the address of free() into rbx
-		"mov %rsi,%rbx \n"
-		// zero out rsi, because free() might think that it contains something that should be freed
-		"xor %rsi,%rsi \n"
-		// break in so that we can check out the arguments right before making the call
-		"int $3 \n"
-		// call free()
-		"callq *%rbx \n"
-		// restore previous rbx value
-		"pop %rbx"
-	);
-
-	// we already overwrote the RET instruction at the end of this function
-	// with an INT 3, so at this point the injector will regain control of
-	// the target's execution.
+	// compiler generates: pop rbp; ret -> ret is overwritten with INT3
 }
 
-/*
- * injectSharedLibrary_end()
- *
- * This function's only purpose is to be contiguous to injectSharedLibrary(),
- * so that we can use its address to more precisely figure out how long
- * injectSharedLibrary() is.
- *
- */
-
-void injectSharedLibrary_end()
-{
-}
+void bootstrap_end() {}
 
 int main(int argc, char** argv)
 {
-	if(argc < 4)
-	{
-		usage(argv[0]);
-		return 1;
-	}
+	if(argc < 4) { pr_usage(argv[0]); return 1; }
 
 	char* command = argv[1];
 	char* commandArg = argv[2];
 	char* libname = argv[3];
 	char* libPath = realpath(libname, NULL);
-
 	char* processName = NULL;
 	pid_t target = 0;
 
-	if(!libPath)
-	{
-		fprintf(stderr, "can't find file \"%s\"\n", libname);
-		return 1;
-	}
+	if(!libPath) { fprintf(stderr, "can't find file \"%s\"\n", libname); return 1; }
 
-	if(!strcmp(command, "-n"))
-	{
+	if(!strcmp(command, "-n")) {
 		processName = commandArg;
-		target = findProcessByName(processName);
-		if(target == -1)
-		{
+		target = scanproc(processName);
+		if(target == -1) {
 			fprintf(stderr, "doesn't look like a process named \"%s\" is running right now\n", processName);
 			return 1;
 		}
-
 		printf("targeting process \"%s\" with pid %d\n", processName, target);
-	}
-	else if(!strcmp(command, "-p"))
-	{
+	} else if(!strcmp(command, "-p")) {
 		target = atoi(commandArg);
 		printf("targeting process with pid %d\n", target);
-	}
-	else
-	{
-		usage(argv[0]);
-		return 1;
+	} else {
+		pr_usage(argv[0]); return 1;
 	}
 
 	int libPathLength = strlen(libPath) + 1;
-
 	int mypid = getpid();
-	long mylibcaddr = getlibcaddr(mypid);
+	long mylibcaddr = get_modbase(mypid);
 
-	// find the addresses of the syscalls that we'd like to use inside the
-	// target, as loaded inside THIS process (i.e. NOT the target process)
-	long mallocAddr = getFunctionAddress("malloc");
-	long freeAddr = getFunctionAddress("free");
-	long dlopenAddr = getFunctionAddress("__libc_dlopen_mode");
-
-	// use the base address of libc to calculate offsets for the syscalls
-	// we want to use
-	long mallocOffset = mallocAddr - mylibcaddr;
-	long freeOffset = freeAddr - mylibcaddr;
+	long dlopenAddr = sym_dl_addr();
 	long dlopenOffset = dlopenAddr - mylibcaddr;
 
-
-	// get the target process' libc address and use it to find the
-	// addresses of the syscalls we want to use inside the target process
-	long targetLibcAddr = getlibcaddr(target);
-	long targetMallocAddr = targetLibcAddr + mallocOffset;
-	long targetFreeAddr = targetLibcAddr + freeOffset;
+	long targetLibcAddr = get_modbase(target);
 	long targetDlopenAddr = targetLibcAddr + dlopenOffset;
+
+	fprintf(stderr, "[debug] mylibcaddr=0x%lx mypid=%d\n", mylibcaddr, mypid);
+	fprintf(stderr, "[debug] targetLibcAddr=0x%lx target=%d\n", targetLibcAddr, target);
+	fprintf(stderr, "[debug] dlopen    our=0x%lx off=0x%lx target=0x%lx\n",
+		dlopenAddr, dlopenOffset, targetDlopenAddr);
 
 	struct user_regs_struct oldregs, regs;
 	memset(&oldregs, 0, sizeof(struct user_regs_struct));
 	memset(&regs, 0, sizeof(struct user_regs_struct));
 
-	ptrace_attach(target);
-
-	ptrace_getregs(target, &oldregs);
+	proc_attach(target);
+	proc_getregs(target, &oldregs);
 	memcpy(&regs, &oldregs, sizeof(struct user_regs_struct));
+	fprintf(stderr, "[debug] orig RIP=0x%llx RSP=0x%llx\n", oldregs.rip, oldregs.rsp);
 
-	// find a good address to copy code to
-	long addr = freespaceaddr(target) + sizeof(long);
+	// compute shellcode size and find RET to overwrite with INT3
+	size_t bootstrap_size = (intptr_t)bootstrap_end - (intptr_t)bootstrap;
+	intptr_t bootstrap_ret = (intptr_t)scan_ret(bootstrap_end) - (intptr_t)bootstrap;
 
-	// now that we have an address to copy code to, set the target's rip to
-	// it. we have to advance by 2 bytes here because rip gets incremented
-	// by the size of the current instruction, and the instruction at the
-	// start of the function to inject always happens to be 2 bytes long.
-	regs.rip = addr + 2;
+	fprintf(stderr, "[debug] shellcode func=%p end=%p size=%zu ret_off=%ld\n",
+		bootstrap, bootstrap_end, bootstrap_size, bootstrap_ret);
 
-	// pass arguments to my function injectSharedLibrary() by loading them
-	// into the right registers. note that this will definitely only work
-	// on x64, because it relies on the x64 calling convention, in which
-	// arguments are passed via registers rdi, rsi, rdx, rcx, r8, and r9.
-	// see comments in injectSharedLibrary() for more details.
-	regs.rdi = targetMallocAddr;
-	regs.rsi = targetFreeAddr;
-	regs.rdx = targetDlopenAddr;
-	regs.rcx = libPathLength;
-	ptrace_setregs(target, &regs);
+	// build shellcode buffer with RET -> INT3
+	char* newcode = malloc(bootstrap_size * sizeof(char));
+	memset(newcode, 0, bootstrap_size * sizeof(char));
+	memcpy(newcode, bootstrap, bootstrap_size - 1);
+	newcode[bootstrap_ret] = OP_BKPT;
 
-	// figure out the size of injectSharedLibrary() so we know how big of a buffer to allocate. 
-	size_t injectSharedLibrary_size = (intptr_t)injectSharedLibrary_end - (intptr_t)injectSharedLibrary;
+	// layout: [shellcode] [path string] [private stack page (4KB)]
+	size_t path_offset = (bootstrap_size + 15) & ~15;  // 16-byte aligned
+	size_t code_size = path_offset + libPathLength;
+	size_t mmap_size = ((code_size + 0xfff) & ~0xfff) + 4096;  // +1 page for stack
 
-	// also figure out where the RET instruction at the end of
-	// injectSharedLibrary() lies so that we can overwrite it with an INT 3
-	// in order to break back into the target process. note that on x64,
-	// gcc and clang both force function addresses to be word-aligned,
-	// which means that functions are padded with NOPs. as a result, even
-	// though we've found the length of the function, it is very likely
-	// padded with NOPs, so we need to actually search to find the RET.
-	intptr_t injectSharedLibrary_ret = (intptr_t)findRet(injectSharedLibrary_end) - (intptr_t)injectSharedLibrary;
+	long injectAddr = 0;
+	char* backup = NULL;
 
-	// back up whatever data used to be at the address we want to modify.
-	char* backup = malloc(injectSharedLibrary_size * sizeof(char));
-	ptrace_read(target, addr, backup, injectSharedLibrary_size);
+#ifdef __x86_64__
+	long syscallAddr = scangadget(target, targetLibcAddr + 0x20000, 0x100000);
+	if (syscallAddr) {
+		fprintf(stderr, "[debug] found syscall at 0x%lx, allocating RWX via mmap\n", syscallAddr);
 
-	// set up a buffer to hold the code we're going to inject into the
-	// target process.
-	char* newcode = malloc(injectSharedLibrary_size * sizeof(char));
-	memset(newcode, 0, injectSharedLibrary_size * sizeof(char));
+		// mmap(0, mmap_size, RWX, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+		regs.rax = 9;
+		regs.rdi = 0;
+		regs.rsi = mmap_size;
+		regs.rdx = 7;            // PROT_READ | PROT_WRITE | PROT_EXEC
+		regs.r10 = 0x22;         // MAP_PRIVATE | MAP_ANONYMOUS
+		regs.r8  = (unsigned long)-1;
+		regs.r9  = 0;
+		regs.rip = syscallAddr;
+		proc_setregs(target, &regs);
 
-	// copy the code of injectSharedLibrary() to a buffer.
-	memcpy(newcode, injectSharedLibrary, injectSharedLibrary_size - 1);
-	// overwrite the RET instruction with an INT 3.
-	newcode[injectSharedLibrary_ret] = INTEL_INT3_INSTRUCTION;
+		proc_syscall(target);
+		proc_syscall(target);
 
-	// copy injectSharedLibrary()'s code to the target address inside the
-	// target process' address space.
-	ptrace_write(target, addr, newcode, injectSharedLibrary_size);
+		struct user_regs_struct mmap_regs;
+		proc_getregs(target, &mmap_regs);
+		injectAddr = mmap_regs.rax;
+		fprintf(stderr, "[debug] mmap returned 0x%lx\n", injectAddr);
 
-	// now that the new code is in place, let the target run our injected
-	// code.
-	ptrace_cont(target);
+		if ((long)injectAddr < 0 && (long)injectAddr >= -4095)
+			injectAddr = 0;  // mmap failed
+	}
+#endif
 
-	// at this point, the target should have run malloc(). check its return
-	// value to see if it succeeded, and bail out cleanly if it didn't.
-	struct user_regs_struct malloc_regs;
-	memset(&malloc_regs, 0, sizeof(struct user_regs_struct));
-	ptrace_getregs(target, &malloc_regs);
-	unsigned long long targetBuf = malloc_regs.rax;
-	if(targetBuf == 0)
-	{
-		fprintf(stderr, "malloc() failed to allocate memory\n");
-		restoreStateAndDetach(target, addr, backup, injectSharedLibrary_size, oldregs);
-		free(backup);
-		free(newcode);
-		return 1;
+	if (!injectAddr) {
+		// fallback: old method for older kernels
+		injectAddr = scan_free_page(target) + sizeof(long);
+		fprintf(stderr, "[debug] mmap unavailable, using scan_free_page=0x%lx\n", injectAddr);
+		backup = malloc(bootstrap_size * sizeof(char));
+		proc_read(target, injectAddr, backup, bootstrap_size);
 	}
 
-	// if we get here, then malloc likely succeeded, so now we need to copy
-	// the path to the shared library we want to inject into the buffer
-	// that the target process just malloc'd. this is needed so that it can
-	// be passed as an argument to __libc_dlopen_mode later on.
+	// write shellcode + path to the mmap'd region (or fallback addr)
+	fprintf(stderr, "[debug] shellcode bytes:");
+	for (int _i = 0; _i < 32; _i++)
+		fprintf(stderr, " %02x", (unsigned char)newcode[_i]);
+	fprintf(stderr, "\n");
 
-	// read the current value of rax, which contains malloc's return value,
-	// and copy the name of our shared library to that address inside the
-	// target process.
-	ptrace_write(target, targetBuf, libPath, libPathLength);
+	proc_write(target, injectAddr, newcode, bootstrap_size);
+	proc_write(target, injectAddr + path_offset, libPath, libPathLength);
 
-	// continue the target's execution again in order to call
-	// __libc_dlopen_mode.
-	ptrace_cont(target);
+	// verify write
+	{
+		char rdbuf[32];
+		proc_read(target, injectAddr, rdbuf, 32);
+		fprintf(stderr, "[debug] readback bytes:");
+		for (int _i = 0; _i < 32; _i++)
+			fprintf(stderr, " %02x", (unsigned char)rdbuf[_i]);
+		fprintf(stderr, "\n");
+	}
 
-	// check out what the registers look like after calling dlopen. 
+	// calculate private stack top for shellcode (target stack untouched)
+	// stack page is at: injectAddr + code_page_size (rounded up)
+	unsigned long private_stack = injectAddr + ((code_size + 0xfff) & ~0xfff) + 4096;
+
+	// reset regs from oldregs and set up shellcode entry
+	memcpy(&regs, &oldregs, sizeof(struct user_regs_struct));
+	regs.rip = injectAddr;
+	regs.rdi = targetDlopenAddr;
+	regs.rsi = injectAddr + path_offset;  // path address in mmap region
+	regs.rdx = 1;                          // RTLD_LAZY
+	regs.rsp = private_stack;              // PRIVATE stack — target stack untouched
+	proc_setregs(target, &regs);
+
+	fprintf(stderr, "[debug] starting shellcode RIP=0x%lx RSP=0x%lx (private)\n",
+		injectAddr, private_stack);
+	proc_resume(target);
+
+	// check dlopen result
 	struct user_regs_struct dlopen_regs;
 	memset(&dlopen_regs, 0, sizeof(struct user_regs_struct));
-	ptrace_getregs(target, &dlopen_regs);
+	proc_getregs(target, &dlopen_regs);
 	unsigned long long libAddr = dlopen_regs.rax;
 
-	// if rax is 0 here, then __libc_dlopen_mode failed, and we should bail
-	// out cleanly.
-	if(libAddr == 0)
-	{
-		fprintf(stderr, "__libc_dlopen_mode() failed to load %s\n", libname);
-		restoreStateAndDetach(target, addr, backup, injectSharedLibrary_size, oldregs);
-		free(backup);
-		free(newcode);
+	if(libAddr == 0) {
+		fprintf(stderr, "dlopen() failed to load %s\n", libname);
+		proc_setregs(target, &oldregs);
+		proc_detach(target);
+		free(backup); free(newcode);
 		return 1;
 	}
 
-	// now check /proc/pid/maps to see whether injection was successful.
-	if(checkloaded(target, libname))
-	{
+	fprintf(stderr, "[debug] dlopen returned 0x%llx\n", libAddr);
+
+	// continue shellcode to its epilogue (pop rbp; int3)
+	proc_resume(target);
+
+	// verify injection
+	if(is_mod_loaded(target, libPath))
 		printf("\"%s\" successfully injected\n", libname);
-	}
 	else
-	{
 		fprintf(stderr, "could not inject \"%s\"\n", libname);
-	}
 
-	// as a courtesy, free the buffer that we allocated inside the target
-	// process. we don't really care whether this succeeds, so don't
-	// bother checking the return value.
-	ptrace_cont(target);
+	if(backup)
+		proc_write(target, injectAddr, backup, bootstrap_size);
+	proc_setregs(target, &oldregs);
+	proc_detach(target);
 
-	// at this point, if everything went according to plan, we've loaded
-	// the shared library inside the target process, so we're done. restore
-	// the old state and detach from the target.
-	restoreStateAndDetach(target, addr, backup, injectSharedLibrary_size, oldregs);
-	free(backup);
-	free(newcode);
-
+	free(backup); free(newcode);
 	return 0;
 }
